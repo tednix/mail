@@ -2,10 +2,12 @@ package mail
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/smtp"
+	"net/textproto"
 	"strings"
 	"time"
 )
@@ -47,6 +49,22 @@ type Dialer struct {
 	// Whether we should retry mailing if the connection returned an error,
 	// defaults to true.
 	RetryFailure bool
+	// SkipRefusedRecipients decides what happens when the server refuses
+	// one recipient of a mail for good, with a 5xx reply to RCPT.
+	//
+	// When it is false, which is the default, the send stops at the first
+	// refused recipient and nobody gets the mail.
+	//
+	// When it is true, the mail is sent to the recipients the server
+	// accepts. The send then fails with a *RefusedRecipientsError that
+	// lists the refused recipients. Send and DialAndSend return it as the
+	// cause of a *SendError. If the server refuses every recipient, there
+	// is nobody to send to, and the send returns the reply to the first
+	// one, the same as when this is false.
+	//
+	// A recipient refused with any other reply, such as a temporary 4xx,
+	// always stops the send, so the caller can send the whole mail again.
+	SkipRefusedRecipients bool
 }
 
 // NewDialer returns a new SMTP Dialer. The given parameters are used to connect
@@ -248,10 +266,29 @@ func (c *smtpSender) Send(from string, to []string, msg io.WriterTo) error {
 		return err
 	}
 
+	var (
+		refused      []RefusedRecipient
+		firstRefusal error
+		accepted     int
+	)
 	for _, addr := range to {
-		if err := c.Rcpt(addr); err != nil {
+		err := c.Rcpt(addr)
+		if err == nil {
+			accepted++
+			continue
+		}
+		reply := permanentReply(err)
+		if !c.d.SkipRefusedRecipients || reply == nil {
 			return err
 		}
+		if firstRefusal == nil {
+			firstRefusal = err
+		}
+		refused = append(refused, RefusedRecipient{Address: addr, Err: reply})
+	}
+	if firstRefusal != nil && accepted == 0 {
+		// The server accepted nobody, so there is no mail to send.
+		return firstRefusal
 	}
 
 	w, err := c.Data()
@@ -264,7 +301,24 @@ func (c *smtpSender) Send(from string, to []string, msg io.WriterTo) error {
 		return err
 	}
 
-	return w.Close()
+	if err := w.Close(); err != nil {
+		return err
+	}
+	if len(refused) > 0 {
+		return &RefusedRecipientsError{Refused: refused}
+	}
+	return nil
+}
+
+// permanentReply returns the reply of the server that err holds, if it is a
+// 5xx reply. Such a reply is permanent: the server will refuse the same
+// command again. For every other error it returns nil.
+func permanentReply(err error) *textproto.Error {
+	var reply *textproto.Error
+	if errors.As(err, &reply) && reply.Code >= 500 && reply.Code <= 599 {
+		return reply
+	}
+	return nil
 }
 
 func (c *smtpSender) Close() error {
