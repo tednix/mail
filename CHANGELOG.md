@@ -11,6 +11,8 @@ This project adheres to [Semantic Versioning](http://semver.org/).
   server accepts. The send then returns a `RefusedRecipientsError` that lists
   the refused ones. It is false by default, so nothing changes for existing
   callers.
+- `SendError.Unwrap`, so that `errors.Is` and `errors.As` find the cause of a
+  failed send.
 
 ## [2.3.1] - 2018-11-12
 

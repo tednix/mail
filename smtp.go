@@ -2,6 +2,7 @@ package mail
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -55,8 +56,9 @@ type Dialer struct {
 	// refused recipient and nobody gets the mail.
 	//
 	// When it is true, the mail is sent to the recipients the server
-	// accepts. The send then returns a *RefusedRecipientsError that lists
-	// the refused recipients. If the server refuses every recipient, there
+	// accepts. The send then fails with a *RefusedRecipientsError that
+	// lists the refused recipients. Send and DialAndSend return it as the
+	// cause of a *SendError. If the server refuses every recipient, there
 	// is nobody to send to, and the send returns the reply to the first
 	// one, the same as when this is false.
 	//
@@ -264,18 +266,29 @@ func (c *smtpSender) Send(from string, to []string, msg io.WriterTo) error {
 		return err
 	}
 
-	var refused []RefusedRecipient
+	var (
+		refused      []RefusedRecipient
+		firstRefusal error
+		accepted     int
+	)
 	for _, addr := range to {
-		if err := c.Rcpt(addr); err != nil {
-			if !c.d.SkipRefusedRecipients || !refusedForGood(err) {
-				return err
-			}
-			refused = append(refused, RefusedRecipient{Address: addr, Err: err})
+		err := c.Rcpt(addr)
+		if err == nil {
+			accepted++
+			continue
 		}
+		reply := permanentReply(err)
+		if !c.d.SkipRefusedRecipients || reply == nil {
+			return err
+		}
+		if firstRefusal == nil {
+			firstRefusal = err
+		}
+		refused = append(refused, RefusedRecipient{Address: addr, Err: reply})
 	}
-	if len(refused) > 0 && len(refused) == len(to) {
+	if firstRefusal != nil && accepted == 0 {
 		// The server accepted nobody, so there is no mail to send.
-		return refused[0].Err
+		return firstRefusal
 	}
 
 	w, err := c.Data()
@@ -297,11 +310,15 @@ func (c *smtpSender) Send(from string, to []string, msg io.WriterTo) error {
 	return nil
 }
 
-// refusedForGood reports whether err is a 5xx reply of the server. Such a
-// reply is permanent: the server will refuse the same command again.
-func refusedForGood(err error) bool {
-	reply, ok := err.(*textproto.Error)
-	return ok && reply.Code >= 500 && reply.Code <= 599
+// permanentReply returns the reply of the server that err holds, if it is a
+// 5xx reply. Such a reply is permanent: the server will refuse the same
+// command again. For every other error it returns nil.
+func permanentReply(err error) *textproto.Error {
+	var reply *textproto.Error
+	if errors.As(err, &reply) && reply.Code >= 500 && reply.Code <= 599 {
+		return reply
+	}
+	return nil
 }
 
 func (c *smtpSender) Close() error {
