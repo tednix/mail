@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/smtp"
+	"net/textproto"
 	"reflect"
 	"testing"
 	"time"
@@ -271,6 +272,134 @@ func TestDialerTimeoutNoRetry(t *testing.T) {
 	}
 }
 
+// The server refuses one of the two recipients for good. With
+// SkipRefusedRecipients, the mail is sent to the other recipient, and the
+// error lists the refused one.
+func TestDialerSkipsRefusedRecipient(t *testing.T) {
+	for _, refused := range []string{testTo1, testTo2} {
+		reply := &textproto.Error{Code: 550, Msg: "Mailbox not found"}
+		d := &Dialer{Host: testHost, Port: testPort, SkipRefusedRecipients: true}
+
+		err := sendMailWithRefusals(t, d, map[string]error{refused: reply}, []string{
+			"Extension STARTTLS",
+			"StartTLS",
+			"Mail " + testFrom,
+			"Rcpt " + testTo1,
+			"Rcpt " + testTo2,
+			"Data",
+			"Write message",
+			"Close writer",
+			"Quit",
+		})
+
+		got, ok := sendErrorCause(t, err).(*RefusedRecipientsError)
+		if !ok {
+			t.Fatalf("refused %s: expected a *RefusedRecipientsError, but got: %v", refused, err)
+		}
+		want := []RefusedRecipient{{Address: refused, Err: reply}}
+		if !reflect.DeepEqual(got.Refused, want) {
+			t.Errorf("refused %s: the error lists %v, want %v", refused, got.Refused, want)
+		}
+		// The reply is printed by Go, and Go has changed how it prints
+		// it, so the test does not spell that part out.
+		wantText := "gomail: could not send email 1: gomail: the mail was sent, " +
+			"but the server refused these recipients: " + refused + " (" + reply.Error() + ")"
+		if err.Error() != wantText {
+			t.Errorf("refused %s: the error text is %q, want %q", refused, err.Error(), wantText)
+		}
+	}
+}
+
+// Without SkipRefusedRecipients, the send stops at the first refused
+// recipient, as it always did. Nobody gets the mail.
+func TestDialerStopsAtRefusedRecipientByDefault(t *testing.T) {
+	reply := &textproto.Error{Code: 550, Msg: "Mailbox not found"}
+	d := &Dialer{Host: testHost, Port: testPort}
+
+	err := sendMailWithRefusals(t, d, map[string]error{testTo1: reply}, []string{
+		"Extension STARTTLS",
+		"StartTLS",
+		"Mail " + testFrom,
+		"Rcpt " + testTo1,
+		"Quit",
+	})
+
+	if cause := sendErrorCause(t, err); cause != reply {
+		t.Errorf("expected the reply of the server, but got: %v", cause)
+	}
+}
+
+// The server refuses every recipient, so there is nobody to send to. The
+// send returns the reply to the first recipient, with and without
+// SkipRefusedRecipients.
+func TestDialerSendsNothingWhenEveryRecipientIsRefused(t *testing.T) {
+	first := &textproto.Error{Code: 551, Msg: "Recipient unknown"}
+	second := &textproto.Error{Code: 550, Msg: "Mailbox not found"}
+	d := &Dialer{Host: testHost, Port: testPort, SkipRefusedRecipients: true}
+
+	err := sendMailWithRefusals(t, d, map[string]error{testTo1: first, testTo2: second}, []string{
+		"Extension STARTTLS",
+		"StartTLS",
+		"Mail " + testFrom,
+		"Rcpt " + testTo1,
+		"Rcpt " + testTo2,
+		"Quit",
+	})
+
+	if cause := sendErrorCause(t, err); cause != first {
+		t.Errorf("expected the reply to the first recipient, but got: %v", cause)
+	}
+}
+
+// A recipient refused with a temporary reply stops the send even with
+// SkipRefusedRecipients. Nothing is sent, so the caller can send the whole
+// mail again without anybody getting it twice.
+func TestDialerStopsAtTemporarilyRefusedRecipient(t *testing.T) {
+	reply := &textproto.Error{Code: 450, Msg: "Mailbox busy"}
+	d := &Dialer{Host: testHost, Port: testPort, SkipRefusedRecipients: true}
+
+	err := sendMailWithRefusals(t, d, map[string]error{testTo2: reply}, []string{
+		"Extension STARTTLS",
+		"StartTLS",
+		"Mail " + testFrom,
+		"Rcpt " + testTo1,
+		"Rcpt " + testTo2,
+		"Quit",
+	})
+
+	if cause := sendErrorCause(t, err); cause != reply {
+		t.Errorf("expected the reply of the server, but got: %v", cause)
+	}
+}
+
+// sendMailWithRefusals sends the test message to a server that answers RCPT
+// with the given errors. It checks that the client gave exactly the commands
+// in want, and returns the error of the send.
+func sendMailWithRefusals(t *testing.T, d *Dialer, rcptErrors map[string]error, want []string) error {
+	testClient := &mockClient{
+		t:          t,
+		addr:       addr(d.Host, d.Port),
+		config:     d.TLSConfig,
+		startTLS:   true,
+		rcptErrors: rcptErrors,
+	}
+
+	err := doTestSendMail(t, d, testClient, want)
+	if testClient.i != len(want) {
+		t.Errorf("the client stopped before %q", want[testClient.i])
+	}
+	return err
+}
+
+// sendErrorCause returns the cause of err, which must be a *SendError.
+func sendErrorCause(t *testing.T, err error) error {
+	sendErr, ok := err.(*SendError)
+	if !ok {
+		t.Fatalf("expected a *SendError, but got: %v", err)
+	}
+	return sendErr.Cause
+}
+
 type mockClient struct {
 	t        *testing.T
 	i        int
@@ -279,6 +408,9 @@ type mockClient struct {
 	config   *tls.Config
 	startTLS bool
 	timeout  bool
+	// rcptErrors holds the error that Rcpt returns for an address. Rcpt
+	// accepts an address that is not in it.
+	rcptErrors map[string]error
 }
 
 func (c *mockClient) Hello(localName string) error {
@@ -320,7 +452,7 @@ func (c *mockClient) Mail(from string) error {
 
 func (c *mockClient) Rcpt(to string) error {
 	c.do("Rcpt " + to)
-	return nil
+	return c.rcptErrors[to]
 }
 
 func (c *mockClient) Data() (io.WriteCloser, error) {

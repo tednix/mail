@@ -4,6 +4,14 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## *Unreleased*
 
+### Added
+
+- `Dialer.SkipRefusedRecipients`: when it is true and the server refuses a
+  recipient with a 5xx reply, the mail is still sent to the recipients the
+  server accepts. The send then returns a `RefusedRecipientsError` that lists
+  the refused ones. It is false by default, so nothing changes for existing
+  callers.
+
 ## [2.3.1] - 2018-11-12
 
 ### Fixed

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/smtp"
+	"net/textproto"
 	"strings"
 	"time"
 )
@@ -47,6 +48,21 @@ type Dialer struct {
 	// Whether we should retry mailing if the connection returned an error,
 	// defaults to true.
 	RetryFailure bool
+	// SkipRefusedRecipients decides what happens when the server refuses
+	// one recipient of a mail for good, with a 5xx reply to RCPT.
+	//
+	// When it is false, which is the default, the send stops at the first
+	// refused recipient and nobody gets the mail.
+	//
+	// When it is true, the mail is sent to the recipients the server
+	// accepts. The send then returns a *RefusedRecipientsError that lists
+	// the refused recipients. If the server refuses every recipient, there
+	// is nobody to send to, and the send returns the reply to the first
+	// one, the same as when this is false.
+	//
+	// A recipient refused with any other reply, such as a temporary 4xx,
+	// always stops the send, so the caller can send the whole mail again.
+	SkipRefusedRecipients bool
 }
 
 // NewDialer returns a new SMTP Dialer. The given parameters are used to connect
@@ -248,10 +264,18 @@ func (c *smtpSender) Send(from string, to []string, msg io.WriterTo) error {
 		return err
 	}
 
+	var refused []RefusedRecipient
 	for _, addr := range to {
 		if err := c.Rcpt(addr); err != nil {
-			return err
+			if !c.d.SkipRefusedRecipients || !refusedForGood(err) {
+				return err
+			}
+			refused = append(refused, RefusedRecipient{Address: addr, Err: err})
 		}
+	}
+	if len(refused) > 0 && len(refused) == len(to) {
+		// The server accepted nobody, so there is no mail to send.
+		return refused[0].Err
 	}
 
 	w, err := c.Data()
@@ -264,7 +288,20 @@ func (c *smtpSender) Send(from string, to []string, msg io.WriterTo) error {
 		return err
 	}
 
-	return w.Close()
+	if err := w.Close(); err != nil {
+		return err
+	}
+	if len(refused) > 0 {
+		return &RefusedRecipientsError{Refused: refused}
+	}
+	return nil
+}
+
+// refusedForGood reports whether err is a 5xx reply of the server. Such a
+// reply is permanent: the server will refuse the same command again.
+func refusedForGood(err error) bool {
+	reply, ok := err.(*textproto.Error)
+	return ok && reply.Code >= 500 && reply.Code <= 599
 }
 
 func (c *smtpSender) Close() error {
