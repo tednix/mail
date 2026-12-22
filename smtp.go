@@ -50,7 +50,7 @@ type Dialer struct {
 	// defaults to true.
 	RetryFailure bool
 	// SkipRefusedRecipients decides what happens when the server refuses
-	// one recipient of a mail for good, with a 5xx reply to RCPT.
+	// one recipient of a mail, with a 4xx or 5xx reply to RCPT.
 	//
 	// When it is false, which is the default, the send stops at the first
 	// refused recipient and nobody gets the mail.
@@ -58,12 +58,18 @@ type Dialer struct {
 	// When it is true, the mail is sent to the recipients the server
 	// accepts. The send then fails with a *RefusedRecipientsError that
 	// lists the refused recipients. Send and DialAndSend return it as the
-	// cause of a *SendError. If the server refuses every recipient, there
-	// is nobody to send to, and the send returns the reply to the first
-	// one, the same as when this is false.
+	// cause of a *SendError. A 4xx reply refuses a recipient only for now,
+	// see RefusedRecipient.Temporary. The caller can send the mail again to
+	// those recipients. It must leave out the recipients the server
+	// accepted, or they get the mail twice.
 	//
-	// A recipient refused with any other reply, such as a temporary 4xx,
-	// always stops the send, so the caller can send the whole mail again.
+	// If the server refuses every recipient, there is nobody to send to,
+	// and the send returns one of the replies: the first 4xx reply if there
+	// is one, because the mail is then worth sending again, and otherwise
+	// the first reply.
+	//
+	// The reply 421 always stops the send. With it the server says that it
+	// closes the connection, so it does not refuse just one recipient.
 	SkipRefusedRecipients bool
 }
 
@@ -267,27 +273,35 @@ func (c *smtpSender) Send(from string, to []string, msg io.WriterTo) error {
 	}
 
 	var (
-		refused      []RefusedRecipient
-		firstRefusal error
-		accepted     int
+		refused        []RefusedRecipient
+		firstRefusal   error
+		firstTemporary error
 	)
 	for _, addr := range to {
 		err := c.Rcpt(addr)
 		if err == nil {
-			accepted++
 			continue
 		}
-		reply := permanentReply(err)
+		reply := refusalReply(err)
 		if !c.d.SkipRefusedRecipients || reply == nil {
 			return err
 		}
+		recipient := RefusedRecipient{Address: addr, Err: reply}
 		if firstRefusal == nil {
 			firstRefusal = err
 		}
-		refused = append(refused, RefusedRecipient{Address: addr, Err: reply})
+		if firstTemporary == nil && recipient.Temporary() {
+			firstTemporary = err
+		}
+		refused = append(refused, recipient)
 	}
-	if firstRefusal != nil && accepted == 0 {
-		// The server accepted nobody, so there is no mail to send.
+	if len(refused) > 0 && len(refused) == len(to) {
+		// The server accepted nobody, so there is no mail to send. A
+		// temporary refusal comes first, so that the caller sends the
+		// mail again.
+		if firstTemporary != nil {
+			return firstTemporary
+		}
 		return firstRefusal
 	}
 
@@ -310,15 +324,22 @@ func (c *smtpSender) Send(from string, to []string, msg io.WriterTo) error {
 	return nil
 }
 
-// permanentReply returns the reply of the server that err holds, if it is a
-// 5xx reply. Such a reply is permanent: the server will refuse the same
-// command again. For every other error it returns nil.
-func permanentReply(err error) *textproto.Error {
+// serviceClosing is the reply code of a server that closes the connection. A
+// server can answer any command with it.
+const serviceClosing = 421
+
+// refusalReply returns the reply of the server that err holds, if the server
+// refused one recipient with it: a 4xx or 5xx reply, but not 421. For every
+// other error it returns nil.
+func refusalReply(err error) *textproto.Error {
 	var reply *textproto.Error
-	if errors.As(err, &reply) && reply.Code >= 500 && reply.Code <= 599 {
-		return reply
+	if !errors.As(err, &reply) || reply.Code == serviceClosing {
+		return nil
 	}
-	return nil
+	if reply.Code < 400 || reply.Code > 599 {
+		return nil
+	}
+	return reply
 }
 
 func (c *smtpSender) Close() error {

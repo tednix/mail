@@ -34,6 +34,14 @@ type RefusedRecipient struct {
 	Err *textproto.Error
 }
 
+// Temporary reports whether the server refused the recipient only for now,
+// with a 4xx reply, for example because the mailbox is full. The server may
+// accept the recipient later. A recipient refused with a 5xx reply is refused
+// for good.
+func (r RefusedRecipient) Temporary() bool {
+	return r.Err.Code >= 400 && r.Err.Code <= 499
+}
+
 // A RefusedRecipientsError says that a mail was sent, but not to all of its
 // recipients: the server refused the ones in Refused. Every other recipient
 // of the mail got it.
@@ -46,6 +54,29 @@ type RefusedRecipient struct {
 //	if errors.As(err, &refused) {
 //		// The mail was sent. refused.Refused lists who did not get it.
 //	}
+//
+// To send the mail again to some of the refused recipients, such as the ones
+// refused only for now, give their addresses to Send with a SendFunc:
+//
+//	s, err := d.Dial()
+//	if err != nil {
+//		return err
+//	}
+//	defer s.Close()
+//	return mail.Send(mail.SendFunc(func(from string, _ []string, msg io.WriterTo) error {
+//		return s.Send(from, addresses, msg)
+//	}), m)
+//
+// Three things to know when you send a mail again:
+//
+//   - Call Dial for every attempt. When the server refuses every recipient,
+//     the mail stays open on that connection, and the server may answer the
+//     next mail on it with an error.
+//   - The mail is written again. The To header still names every recipient,
+//     but the Date header is new, unless you set it yourself.
+//   - A file added with AttachReader or EmbedReader is empty the second time,
+//     because its reader is already at the end. Use SetCopyFunc with a
+//     function that starts from the first byte.
 //
 // Send stops at the first error, and this is an error. In a batch of several
 // messages, the messages after this one are not sent.
