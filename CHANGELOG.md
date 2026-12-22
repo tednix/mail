@@ -7,10 +7,13 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 ### Added
 
 - `Dialer.SkipRefusedRecipients`: when it is true and the server refuses a
-  recipient with a 5xx reply, the mail is still sent to the recipients the
-  server accepts. The send then returns a `RefusedRecipientsError` that lists
-  the refused ones. It is false by default, so nothing changes for existing
-  callers.
+  recipient with a 4xx or 5xx reply, the mail is still sent to the recipients
+  the server accepts. The send then returns a `RefusedRecipientsError` that
+  lists the refused ones. It is false by default, so nothing changes for
+  existing callers. In `v2.3.1-patch-2` it covered only 5xx replies, and a 4xx
+  reply stopped the send.
+- `RefusedRecipient.Temporary`: tells a recipient refused only for now (4xx)
+  from one refused for good (5xx).
 - `SendError.Unwrap`, so that `errors.Is` and `errors.As` find the cause of a
   failed send.
 
